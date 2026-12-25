@@ -1,0 +1,310 @@
+package com.github.tvbox.osc.player
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.fongmi.android.tv.player.exo.NbReferer
+import com.github.tvbox.osc.data.AppGraph
+import com.github.tvbox.osc.data.WatchProgressStore
+import com.github.tvbox.osc.net.Preconnect
+import com.github.tvbox.osc.sourcedata.SourceHelper
+import com.github.tvbox.osc.sourcedata.SourceViewModel
+import com.github.tvbox.osc.util.HistoryHelper
+import com.github.tvbox.osc.util.LOG
+import com.github.tvbox.osc.util.MD5
+import com.github.tvbox.osc.util.thunder.Jianpian
+import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
+import org.json.JSONObject
+
+class PreloadCoordinator(
+    private val sourceViewModel: SourceViewModel?,
+) {
+
+    class Snapshot(
+        @JvmField val context: Context,
+        @JvmField val sourceKey: String,
+        @JvmField val playFlag: String?,
+        @JvmField val currentKey: String?,
+        @JvmField val nextKey: String,
+        @JvmField val nextUrl: String?,
+        @JvmField val nextSubtitleKey: String,
+        @JvmField val startSkipMs: Long,
+        @JvmField val exoKernel: Boolean,
+    )
+
+    private class CachedEntry(val info: JSONObject, val at: Long)
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val evaluatePending = AtomicBoolean(false)
+
+    private var requestToken: String? = null
+    private var gaveUpKey: String? = null
+    private var preloadedKey: String? = null
+    private var activeSnapshot: Snapshot? = null
+    private var bufferingCooldownUntil = 0L
+    private var replayReadyPending = false
+
+    private val cache = LinkedHashMap<String, CachedEntry>()
+
+    private val bufferingYield = Runnable {
+        LOG.i("echo-preload-yield: sustained buffering")
+        PreloadManagerHolder.clearAll()
+        preloadedKey = null
+        bufferingCooldownUntil = System.currentTimeMillis() + BUFFERING_COOLDOWN_MS
+    }
+
+    fun scheduleEvaluate(snapshot: Snapshot?) {
+        if (snapshot == null || !PreloadManagerHolder.enabled()) {
+            LOG.i("echo-preload-skip: " + if (snapshot == null) "no next episode" else "switch off")
+            return
+        }
+        handler.removeCallbacks(bufferingYield)
+        postEvaluate(snapshot, EVALUATE_DELAY_MS)
+    }
+
+    private fun postEvaluate(snapshot: Snapshot, delayMs: Long) {
+        if (!evaluatePending.compareAndSet(false, true)) return
+        handler.postDelayed({
+            evaluatePending.set(false)
+            evaluate(snapshot)
+        }, delayMs)
+    }
+
+    fun invalidate() {
+        handler.removeCallbacksAndMessages(null)
+        evaluatePending.set(false)
+        replayReadyPending = false
+        requestToken = null
+        activeSnapshot = null
+    }
+
+    fun dropPreloadData() {
+        preloadedKey = null
+        PreloadManagerHolder.clearAll()
+    }
+
+    fun onMainPlayerBuffering() {
+        if (!PreloadManagerHolder.enabled()) return
+        bufferingCooldownUntil = System.currentTimeMillis() + BUFFERING_COOLDOWN_MS
+        replayReadyPending = true
+        handler.removeCallbacks(bufferingYield)
+        handler.postDelayed(bufferingYield, BUFFERING_YIELD_MS)
+    }
+
+    fun destroy() {
+        handler.removeCallbacksAndMessages(null)
+        evaluatePending.set(false)
+        replayReadyPending = false
+        requestToken = null
+        activeSnapshot = null
+        clearCache()
+        PreloadManagerHolder.release()
+    }
+
+    private fun evaluate(snapshot: Snapshot) {
+        if (!PreloadManagerHolder.enabled()) return
+        if (!snapshot.exoKernel) {
+            LOG.i("echo-preload-skip: non-exo kernel")
+            return
+        }
+        if (replayReadyPending) {
+            replayReadyPending = false
+            if (snapshot.nextKey == preloadedKey) {
+                PreloadManagerHolder.replayReadyIfCompleted()
+            }
+        }
+        val cooldownRemain = bufferingCooldownUntil - System.currentTimeMillis()
+        if (cooldownRemain > 0) {
+            LOG.i("echo-preload-skip: buffering cooldown, retry in " + cooldownRemain + "ms")
+            postEvaluate(snapshot, cooldownRemain)
+            return
+        }
+        if (snapshot.nextKey == snapshot.currentKey) return
+        if (gaveUpKey != null && snapshot.currentKey == gaveUpKey) return
+        if (snapshot.nextKey == preloadedKey) {
+            LOG.i("echo-preload-skip: already preloaded")
+            return
+        }
+        if (preloadedKey != null) {
+            dropPreloadData()
+        }
+        if (snapshot.nextKey == requestToken) {
+            LOG.i("echo-preload-skip: resolving in-flight")
+            return
+        }
+        val nextUrl = requireNotNull(snapshot.nextUrl)
+        if (Jianpian.isJpUrl(nextUrl)) {
+            gaveUp(snapshot)
+            return
+        }
+        // 3.72：下一集地址本身就是 NB getM3u8 限时地址（早已过期）时不预载，切过去由正常播放现取新地址。
+        if (NbReferer.isNb(nextUrl)) {
+            LOG.i("echo-preload-giveup: NB getM3u8, skip preload")
+            gaveUp(snapshot)
+            return
+        }
+        activeSnapshot = snapshot
+        requestToken = snapshot.nextKey + PRELOAD_KEY_SUFFIX
+        LOG.i("echo-preload-resolve: " + nextUrl)
+        val vm = requireNotNull(sourceViewModel)
+        vm.getPlayForPreload(
+            snapshot.sourceKey,
+            snapshot.playFlag,
+            snapshot.nextKey + PRELOAD_KEY_SUFFIX,
+            nextUrl,
+            snapshot.nextSubtitleKey + PRELOAD_KEY_SUFFIX,
+        )
+    }
+
+    suspend fun handlePreloadResult(info: JSONObject?) {
+        val snapshot = activeSnapshot
+        val token = requestToken
+        requestToken = null
+        if (snapshot == null || token == null) {
+            LOG.i("echo-preload-result-drop: no active snapshot (late result)")
+            return
+        }
+        if (info == null || token != info.optString("proKey", "")) {
+            LOG.i("echo-preload-giveup: stale result, target=" + token)
+            gaveUp(snapshot)
+            return
+        }
+        val msg = info.optString("msg", "")
+        val parse = info.optString("parse", "1") == "1"
+        val jx = info.optString("jx", "0") == "1"
+        val playUrl = info.optString("playUrl", "")
+        val rawUrl = info.opt("url")
+        val url = if (rawUrl is JSONArray) {
+            rawUrl.toString()
+        } else if (rawUrl == null) {
+            ""
+        } else {
+            rawUrl.toString()
+        }
+        if (parse || jx || playUrl.isNotEmpty() || msg.isNotEmpty() ||
+            url.isEmpty() ||
+            url.startsWith("[") ||
+            url.startsWith("data:application") ||
+            url.startsWith("tvbox-xg:")
+        ) {
+            val reason = if (parse) {
+                "parse=1"
+            } else if (jx) {
+                "jx=1"
+            } else if (playUrl.isNotEmpty()) {
+                "playUrl=" + playUrl
+            } else if (msg.isNotEmpty()) {
+                "msg=" + msg
+            } else if (url.isEmpty()) {
+                "empty url"
+            } else if (url.startsWith("[")) {
+                "array url"
+            } else if (url.startsWith("data:application")) {
+                "data: url"
+            } else {
+                "tvbox-xg"
+            }
+            LOG.i("echo-preload-giveup: " + reason)
+            gaveUp(snapshot)
+            return
+        }
+        if (isLocalProxyUrl(url)) {
+            LOG.i("echo-preload-giveup: local proxy url")
+            gaveUp(snapshot)
+            return
+        }
+        // 秒播优化：m3u8 + 净化开时不再放弃预载——清单过滤现在由 /adfilter 代理在准备时做
+        // （见 PlaybackStarter ①），预载只需解析地址 + 预热连接 + 磁盘预载，不再需要先净化。
+        // NB、parse=1、jx=1 的放弃规则全部保留。
+        // 3.72：解析出的播放地址是 NB getM3u8 限时地址时不预载、不缓存——3 秒就作废，
+        // 预热 + 下载走完切过去已是死链；不预载，切过去由正常播放现取新地址。
+        if (NbReferer.isNb(url)) {
+            LOG.i("echo-preload-giveup: NB getM3u8 resolved url, skip preload")
+            gaveUp(snapshot)
+            return
+        }
+        val headers = extractHeaders(info)
+        var startPos = snapshot.startSkipMs
+        if (!HistoryHelper.isIncognito()) {
+            try {
+                val history = WatchProgressStore.submitAndAwait {
+                    AppGraph.cacheRepository.get(MD5.string2MD5(snapshot.nextKey))
+                }
+                var rec = 0L
+                if (history is Long) {
+                    rec = history
+                } else if (history is String) {
+                    rec = history.toLong()
+                }
+                startPos = maxOf(startPos, rec)
+            } catch (ignored: Throwable) {
+                LOG.d("PreloadCoordinator", "read saved progress failed, use snapshot start")
+            }
+        }
+        preloadedKey = snapshot.nextKey
+        LOG.i("echo-preload-resolve-ok: " + url)
+        Preconnect.warm(url, headers)
+        try {
+            info.put("proKey", snapshot.nextKey)
+            info.put("subtKey", snapshot.nextSubtitleKey)
+        } catch (ignored: Throwable) {
+            LOG.d("PreloadCoordinator", "mark preload result keys failed")
+        }
+        putCache(snapshot.nextKey, info)
+        PreloadManagerHolder.preload(snapshot.context, url, headers, startPos)
+    }
+
+    fun consumeResult(realKey: String?): JSONObject? {
+        if (realKey == null) return null
+        if (!PreloadManagerHolder.enabled()) {
+            if (cache.isNotEmpty()) cache.clear()
+            return null
+        }
+        val entry = cache.remove(realKey) ?: return null
+        if (PreloadCachePolicy.isExpired(System.currentTimeMillis(), entry.at)) {
+            LOG.i("echo-preload-cache-expired: " + realKey)
+            return null
+        }
+        LOG.i("echo-preload-cache-hit: " + realKey + " size=" + cache.size)
+        return entry.info
+    }
+
+    private fun clearCache() {
+        cache.clear()
+    }
+
+    private fun putCache(key: String, info: JSONObject) {
+        val now = System.currentTimeMillis()
+        val entries = cache.entries.iterator()
+        while (entries.hasNext()) {
+            if (PreloadCachePolicy.isExpired(now, entries.next().value.at)) entries.remove()
+        }
+        cache[key] = CachedEntry(info, now)
+        val keys = cache.keys.iterator()
+        while (PreloadCachePolicy.sizeExceeded(cache.size) && keys.hasNext()) {
+            keys.next()
+            keys.remove()
+        }
+        LOG.i("echo-preload-cache-put: " + key + " size=" + cache.size)
+    }
+
+    private fun gaveUp(snapshot: Snapshot) {
+        gaveUpKey = snapshot.currentKey
+    }
+
+    companion object {
+        private const val EVALUATE_DELAY_MS = 2000L
+
+        private const val BUFFERING_YIELD_MS = 4000L
+        private const val BUFFERING_COOLDOWN_MS = 5_000L
+        private const val PRELOAD_KEY_SUFFIX = "-preload"
+
+        private fun isLocalProxyUrl(url: String): Boolean =
+            url.startsWith("http://127.0.0.1") || url.startsWith("https://127.0.0.1") ||
+                url.startsWith("http://localhost") || url.startsWith("https://localhost")
+
+        private fun extractHeaders(info: JSONObject): HashMap<String, String>? =
+            SourceHelper.extractPlayHeaders(info)
+    }
+}
